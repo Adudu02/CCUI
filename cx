@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import glob
 import json
 import os
@@ -189,6 +190,21 @@ def effective_path(raw):
     return raw, ""
 
 
+def session_writer_active(session_id):
+    lock = CODEX_HOME / "thread-writer-locks" / f"{session_id}.lock"
+    if not lock.exists():
+        return False
+    try:
+        with lock.open("rb") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return True
+
+
 def origin_label(originator, source, thread_source):
     value = str(originator or source or thread_source or "Unknown").strip()
     low = value.lower()
@@ -226,6 +242,7 @@ def load_records():
             "migrated_from": migrated_from, "origin": origin_label(item["originator"], item["source"], sql.get("source") or sql.get("thread_source")),
             "model": item["model"] or sql.get("model") or "", "cli_version": item["cli_version"] or sql.get("cli_version") or "",
             "created_key": created, "last_key": activity, "created": shown_time(created), "last_activity": shown_time(activity),
+            "active_writer": session_writer_active(sid),
         })
         if not records.get(sid) or item["last_key"] >= records[sid]["last_key"]:
             records[sid] = item
@@ -249,7 +266,8 @@ def display_project(item, number):
 
 def display_chat(item, number):
     model = f" [{one_line(item['model'], 60)}]" if item["model"] else ""
-    return f"[{item['origin']}]{model}  {item['last_activity']}  {item['title']}\t{number}"
+    active = " [active]" if item.get("active_writer") else ""
+    return f"[{item['origin']}]{model}{active}  {item['last_activity']}  {item['title']}\t{number}"
 
 
 def preview(item):
@@ -263,6 +281,7 @@ def preview(item):
                        ("Origin", "origin"), ("Created", "created"), ("Last activity", "last_activity"),
                        ("Session file", "file"), ("Model", "model"), ("CLI version", "cli_version")):
         print(f"{label}\n{item.get(key) or 'unknown'}")
+    print(f"Active writer\n{'yes' if item.get('active_writer') else 'no'}")
     if item.get("migrated_from"):
         print(f"Migrated in memory from\n{item['migrated_from']}")
     if item.get("messages"):
@@ -316,6 +335,13 @@ def choose_chat(chats, project_name="all projects"):
 def open_session(item):
     if not os.path.isdir(item["project"]):
         print(f"cx: el proyecto no existe: {item['project']}", file=sys.stderr)
+        return 1
+    if session_writer_active(item["session_id"]):
+        print(
+            "cx: esta sesión ya está abierta en otro Codex (active writer); "
+            "cierra esa instancia y vuelve a intentarlo.",
+            file=sys.stderr,
+        )
         return 1
     codex = shutil.which("codex")
     if not codex:

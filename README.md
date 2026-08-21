@@ -37,6 +37,8 @@ cx --help             Ayuda
 
 En los selectores, `←` vuelve y refresca el inventario; `→` avanza usando sesiones recién leídas. Enter conserva la selección normal; Esc y Ctrl-C cancelan.
 
+Las sesiones bloqueadas por otra instancia aparecen como `[active]`; `cx` no fuerza `resume` ni elimina locks.
+
 ## Datos
 
 `cx` lee las sesiones `~/.codex/sessions/**/rollout-*.jsonl` en una sola pasada por archivo. También lee en modo solo lectura:
