@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Read-only fuzzy browser for local Codex sessions."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CODEX_HOME = Path.home() / ".codex"
+SESSION_GLOB = str(CODEX_HOME / "sessions" / "**" / "rollout-*.jsonl")
+INTERNAL_PREFIXES = (
+    "<recommended_plugins>", "<environment_context>", "<app-context>",
+    "<skills_instructions>", "<permissions instructions>",
+    "<collaboration_mode>", "<apps_instructions>", "<plugins_instructions>",
+    "<system>", "<developer>", "<tool_call>", "<tool_output>",
+    "<base_instructions>", "<dynamic_tools>",
+)
+ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def epoch(value):
+    if isinstance(value, (int, float)):
+        return float(value) / (1000 if value > 10_000_000_000 else 1)
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def shown_time(value):
+    stamp = epoch(value)
+    return dt.datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M") if stamp else "unknown"
+
+
+def one_line(text, limit=240):
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def real_text(payload):
+    parts = []
+    for item in payload.get("content") or []:
+        if not isinstance(item, dict) or item.get("type") not in {"input_text", "output_text", "text"}:
+            continue
+        if isinstance(item.get("text"), str):
+            parts.append(item["text"])
+    return "\n".join(parts).strip()
+
+
+def is_real_user_text(text):
+    stripped = text.lstrip().lower()
+    return bool(text.strip()) and not any(stripped.startswith(prefix) for prefix in INTERNAL_PREFIXES)
+
+
+def read_rollout(path):
+    result = {
+        "file": str(path), "session_id": "", "cwd": "", "raw_cwd": "",
+        "originator": "", "source": "", "cli_version": "", "model": "",
+        "created_key": 0.0, "last_key": path.stat().st_mtime, "first_prompt": "",
+        "messages": [], "cwd_candidates": [],
+    }
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for sequence, line in enumerate(stream):
+                try:
+                    event = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                timestamp = epoch(event.get("timestamp"))
+                if timestamp:
+                    result["created_key"] = result["created_key"] or timestamp
+                    result["last_key"] = max(result["last_key"], timestamp)
+                kind = event.get("type")
+                payload = event.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
+                if kind == "session_meta":
+                    result["session_id"] = payload.get("session_id") or payload.get("id") or result["session_id"]
+                    for key in ("cwd", "originator", "source", "cli_version", "model"):
+                        if payload.get(key):
+                            result[key] = payload[key]
+                    if payload.get("cwd"):
+                        result["cwd_candidates"].append((sequence, payload["cwd"]))
+                elif kind == "turn_context":
+                    if payload.get("cwd"):
+                        result["cwd_candidates"].append((sequence, payload["cwd"]))
+                    for key in ("model", "cli_version"):
+                        if payload.get(key):
+                            result[key] = payload[key]
+                elif kind == "response_item" and payload.get("type") == "message":
+                    role = payload.get("role")
+                    text = real_text(payload)
+                    if role not in {"user", "assistant"} or not is_real_user_text(text):
+                        continue
+                    if role == "user" and not result["first_prompt"]:
+                        result["first_prompt"] = text
+                    result["messages"].append((role, text))
+                    result["messages"] = result["messages"][-6:]
+    except OSError:
+        return None
+    if result["cwd_candidates"]:
+        result["raw_cwd"] = result["cwd_candidates"][-1][1]
+    result["cwd"] = result["raw_cwd"]
+    return result if result["session_id"] or ID_RE.search(path.name) else None
+
+
+def read_session_index():
+    values = {}
+    try:
+        with (CODEX_HOME / "session_index.jsonl").open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if item.get("id"):
+                    values[item["id"]] = item
+    except OSError:
+        pass
+    return values
+
+
+def read_desktop_titles():
+    try:
+        state = json.loads((CODEX_HOME / ".codex-global-state.json").read_text(encoding="utf-8"))
+        nested = state.get("electron-persisted-atom-state")
+        if isinstance(nested, str):
+            nested = json.loads(nested)
+        values = (nested or {}).get("thread-descriptions-v1") or {}
+        return values if isinstance(values, dict) else {}
+    except (OSError, TypeError, ValueError):
+        return {}
+
+
+def read_desktop_projects():
+    try:
+        state = json.loads((CODEX_HOME / ".codex-global-state.json").read_text(encoding="utf-8"))
+        projects = state.get("local-projects") or {}
+        assignments = state.get("thread-project-assignments") or {}
+        roots = {key: (value.get("rootPaths") or [""])[0] for key, value in projects.items() if isinstance(value, dict)}
+        return {sid: roots.get(item.get("projectId"), "") for sid, item in assignments.items() if isinstance(item, dict)}
+    except (OSError, TypeError, ValueError):
+        return {}
+
+
+def read_sqlite_threads():
+    path = CODEX_HOME / "state_5.sqlite"
+    if not path.exists():
+        return {}
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+        con.execute("PRAGMA query_only=ON")
+        rows = con.execute(
+            "SELECT id,title,cwd,source,thread_source,model,cli_version,created_at,"
+            "updated_at,recency_at,created_at_ms,updated_at_ms,recency_at_ms FROM threads"
+        )
+        keys = ("id", "title", "cwd", "source", "thread_source", "model", "cli_version",
+                "created_at", "updated_at", "recency_at", "created_at_ms", "updated_at_ms", "recency_at_ms")
+        values = {row[0]: dict(zip(keys, row)) for row in rows if row[0]}
+        con.close()
+        return values
+    except (OSError, sqlite3.Error):
+        return {}
+
+
+def effective_path(raw):
+    raw = os.path.normpath(os.path.expanduser(str(raw or "")))
+    if not raw:
+        return "", ""
+    if os.path.isdir(raw):
+        return raw, ""
+    if raw == "/home/adudu" or raw.startswith("/home/adudu/"):
+        replacement = "/home/aduduworks" + raw[len("/home/adudu"):]
+        if os.path.isdir(replacement):
+            return replacement, raw
+    return raw, ""
+
+
+def origin_label(originator, source, thread_source):
+    value = str(originator or source or thread_source or "Unknown").strip()
+    low = value.lower()
+    if "desktop" in low or low in {"vscode", "electron"}:
+        return "Desktop"
+    if "cli" in low or low in {"terminal", "shell"}:
+        return "CLI"
+    return value
+
+
+def load_records():
+    index, desktop, desktop_projects, sqlite_rows = read_session_index(), read_desktop_titles(), read_desktop_projects(), read_sqlite_threads()
+    records = {}
+    for name in glob.glob(SESSION_GLOB, recursive=True):
+        path, item = Path(name), read_rollout(Path(name))
+        if not item:
+            continue
+        sid = item["session_id"] or (ID_RE.search(path.name).group(0) if ID_RE.search(path.name) else "")
+        if not sid:
+            continue
+        sql, idx = sqlite_rows.get(sid, {}), index.get(sid, {})
+        raw_cwd = item["raw_cwd"] or sql.get("cwd") or ""
+        project, migrated_from = effective_path(raw_cwd)
+        assigned_project = desktop_projects.get(sid, "")
+        if assigned_project and os.path.isdir(assigned_project):
+            project, migrated_from = assigned_project, raw_cwd if raw_cwd != assigned_project else ""
+        if not project:
+            continue
+        # session_index is the verified sidebar-title source here; the global atom is a stale description fallback.
+        title = idx.get("thread_name") or desktop.get(sid) or sql.get("title") or item["first_prompt"] or f"Session {sid}"
+        activity = max(item["last_key"], epoch(idx.get("updated_at")), epoch(sql.get("recency_at_ms")), epoch(sql.get("updated_at_ms")), epoch(sql.get("recency_at")), epoch(sql.get("updated_at")))
+        created = item["created_key"] or epoch(sql.get("created_at_ms")) or epoch(sql.get("created_at"))
+        item.update({
+            "session_id": sid, "title": one_line(title), "project": project, "raw_cwd": raw_cwd,
+            "migrated_from": migrated_from, "origin": origin_label(item["originator"], item["source"], sql.get("source") or sql.get("thread_source")),
+            "model": item["model"] or sql.get("model") or "", "cli_version": item["cli_version"] or sql.get("cli_version") or "",
+            "created_key": created, "last_key": activity, "created": shown_time(created), "last_activity": shown_time(activity),
+        })
+        if not records.get(sid) or item["last_key"] >= records[sid]["last_key"]:
+            records[sid] = item
+    return sorted(records.values(), key=lambda row: (-row["last_key"], row["title"].lower(), row["session_id"]))
+
+
+def project_records(records):
+    projects = {}
+    for item in records:
+        path = item["project"]
+        project = projects.setdefault(path, {"project": path, "name": Path(path).name or path, "count": 0, "missing": not os.path.isdir(path)})
+        project["count"] += 1
+    return sorted(projects.values(), key=lambda row: (row["name"].lower(), row["project"]))
+
+
+def display_project(item, number):
+    missing = " [missing]" if item["missing"] else ""
+    path = item["project"].replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+    return f"{item['name']}{missing}  {path}  ({item['count']} chats)\t{number}"
+
+
+def display_chat(item, number):
+    model = f" [{one_line(item['model'], 60)}]" if item["model"] else ""
+    return f"[{item['origin']}]{model}  {item['last_activity']}  {item['title']}\t{number}"
+
+
+def preview(item):
+    if "session_id" not in item:
+        print(f"Project\n{item.get('name', '')}\nPath\n{item.get('project', '')}\nChats\n{item.get('count', 0)}")
+        if item.get("missing"):
+            print("Status\n[missing]")
+        return
+    print("Conversation preview")
+    for label, key in (("Title", "title"), ("Session ID", "session_id"), ("Project", "project"),
+                       ("Origin", "origin"), ("Created", "created"), ("Last activity", "last_activity"),
+                       ("Session file", "file"), ("Model", "model"), ("CLI version", "cli_version")):
+        print(f"{label}\n{item.get(key) or 'unknown'}")
+    if item.get("migrated_from"):
+        print(f"Migrated in memory from\n{item['migrated_from']}")
+    if item.get("messages"):
+        print("\nRecent messages")
+        for role, text in item["messages"][-4:]:
+            print(f"\n{role.upper()}\n{one_line(text, 420)}")
+
+
+def run_fzf(items, lines, prompt, header):
+    fzf = shutil.which("fzf")
+    if not fzf:
+        print("cx: falta fzf; instálalo para usar el selector.", file=sys.stderr)
+        return "cancel", None
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="cx-", suffix=".json", delete=False) as stream:
+        json.dump(items, stream, ensure_ascii=False)
+        preview_file = stream.name
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --preview-file {shlex.quote(preview_file)} {{}}"
+    args = [fzf, "--height=80%", "--reverse", "--border", "--prompt", prompt, "--header", header,
+            "--delimiter", "\t", "--with-nth", "1", "--nth", "1", "--expect=left,right",
+            "--preview", command, "--preview-window", "right:52%:wrap"]
+    try:
+        result = subprocess.run(args, input="\n".join(lines) + "\n", text=True, stdout=subprocess.PIPE)
+    except (OSError, KeyboardInterrupt):
+        return "cancel", None
+    finally:
+        try:
+            os.unlink(preview_file)
+        except OSError:
+            pass
+    output = result.stdout.splitlines()
+    if output and not output[0].strip():
+        output = output[1:]
+    if not output:
+        return "cancel", None
+    action = output[0] if output[0] in {"left", "right"} else "enter"
+    selected = output[1] if action in {"left", "right"} and len(output) > 1 else output[0]
+    try:
+        return action, items[int(selected.rsplit("\t", 1)[1])]
+    except (IndexError, ValueError):
+        return "cancel", None
+
+
+def choose_project(projects):
+    return run_fzf(projects, [display_project(x, i) for i, x in enumerate(projects)], "Project > ", "Enter/→ avanzar • ← regresar • Esc/Ctrl-C cancelar")
+
+
+def choose_chat(chats, project_name="all projects"):
+    return run_fzf(chats, [display_chat(x, i) for i, x in enumerate(chats)], "Chat > ", f"Codex chats — {project_name} • Enter/→ abrir • ← proyectos")
+
+
+def open_session(item):
+    if not os.path.isdir(item["project"]):
+        print(f"cx: el proyecto no existe: {item['project']}", file=sys.stderr)
+        return 1
+    codex = shutil.which("codex")
+    if not codex:
+        print("cx: no encuentro codex en PATH.", file=sys.stderr)
+        return 1
+    os.execv(codex, [codex, "-C", item["project"], "resume", item["session_id"]])
+    return 1
+
+
+def help_text():
+    print("cx                    Select project → conversation")
+    print("cx --all              Select any conversation")
+    print("cx --last             Select project → latest conversation")
+    print("cx --project          Select project → new Codex session")
+    print("cx --help             Show help")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "--preview-file":
+        try:
+            item = json.loads(Path(argv[1]).read_text(encoding="utf-8"))[int(argv[2].rsplit("\t", 1)[1])]
+            preview(item)
+            return 0
+        except (IndexError, ValueError, OSError, json.JSONDecodeError):
+            return 1
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--last", action="store_true")
+    parser.add_argument("--project", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    args = parser.parse_args(argv)
+    if args.help:
+        help_text()
+        return 0
+    if not shutil.which("codex"):
+        print("cx: no encuentro codex en PATH.", file=sys.stderr)
+        return 1
+    records = load_records()
+    if not records:
+        print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
+        return 1
+    mode = "--all" if args.all else "--last" if args.last else "--project" if args.project else "default"
+    projects = project_records(records)
+    if mode == "--all":
+        action, chat = choose_chat(records)
+        return open_session(chat) if action in {"enter", "right"} and chat else 0
+    while True:
+        action, selected = choose_project(projects)
+        if action not in {"enter", "right"} or not selected:
+            return 0
+        project = selected["project"]
+        if not os.path.isdir(project):
+            print(f"cx: el proyecto no existe: {project}", file=sys.stderr)
+            return 1
+        if mode == "--project":
+            codex = shutil.which("codex")
+            os.execv(codex, [codex, "-C", project])
+        chats = sorted((x for x in records if x["project"] == project), key=lambda x: (-x["last_key"], x["title"].lower()))
+        if mode == "--last":
+            return open_session(chats[0]) if chats else 1
+        chat_action, chat = choose_chat(chats, selected["name"])
+        if chat_action == "left":
+            continue
+        return open_session(chat) if chat_action in {"enter", "right"} and chat else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
