@@ -306,11 +306,11 @@ def run_fzf(items, lines, prompt, header):
 
 
 def choose_project(projects):
-    return run_fzf(projects, [display_project(x, i) for i, x in enumerate(projects)], "Project > ", "Enter/→ avanzar • ← regresar • Esc/Ctrl-C cancelar")
+    return run_fzf(projects, [display_project(x, i) for i, x in enumerate(projects)], "Project > ", "Enter/→ avanzar y refrescar • ← regresar y refrescar • Esc/Ctrl-C cancelar")
 
 
 def choose_chat(chats, project_name="all projects"):
-    return run_fzf(chats, [display_chat(x, i) for i, x in enumerate(chats)], "Chat > ", f"Codex chats — {project_name} • Enter/→ abrir • ← proyectos")
+    return run_fzf(chats, [display_chat(x, i) for i, x in enumerate(chats)], "Chat > ", f"Codex chats — {project_name} • Enter/→ abrir • ← proyectos y refrescar")
 
 
 def open_session(item):
@@ -331,6 +331,11 @@ def help_text():
     print("cx --last             Select project → latest conversation")
     print("cx --project          Select project → new Codex session")
     print("cx --help             Show help")
+
+
+def load_inventory():
+    records = load_records()
+    return records, project_records(records)
 
 
 def main(argv=None):
@@ -354,16 +359,19 @@ def main(argv=None):
     if not shutil.which("codex"):
         print("cx: no encuentro codex en PATH.", file=sys.stderr)
         return 1
-    records = load_records()
-    if not records:
-        print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
-        return 1
     mode = "--all" if args.all else "--last" if args.last else "--project" if args.project else "default"
-    projects = project_records(records)
     if mode == "--all":
+        records, _ = load_inventory()
+        if not records:
+            print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
+            return 1
         action, chat = choose_chat(records)
         return open_session(chat) if action in {"enter", "right"} and chat else 0
     while True:
+        records, projects = load_inventory()
+        if not records:
+            print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
+            return 1
         action, selected = choose_project(projects)
         if action not in {"enter", "right"} or not selected:
             return 0
@@ -374,6 +382,7 @@ def main(argv=None):
         if mode == "--project":
             codex = shutil.which("codex")
             os.execv(codex, [codex, "-C", project])
+        records, _ = load_inventory()
         chats = sorted((x for x in records if x["project"] == project), key=lambda x: (-x["last_key"], x["title"].lower()))
         if mode == "--last":
             return open_session(chats[0]) if chats else 1

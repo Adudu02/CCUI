@@ -35,7 +35,7 @@ cx --project          Proyecto → nueva sesión Codex
 cx --help             Ayuda
 ```
 
-En los selectores, `←` vuelve y `→` avanza. Enter conserva la selección normal; Esc y Ctrl-C cancelan.
+En los selectores, `←` vuelve y refresca el inventario; `→` avanza usando sesiones recién leídas. Enter conserva la selección normal; Esc y Ctrl-C cancelan.
 
 ## Datos
 
