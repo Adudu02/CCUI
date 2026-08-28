@@ -49,6 +49,16 @@ Las sesiones bloqueadas por otra instancia aparecen como `[active]`; `cx` no fue
 
 Las asignaciones Desktop `thread-project-assignments` → `local-projects.rootPaths` permiten resolver sesiones antiguas hacia el proyecto actual sin reescribir históricos. Los prompts internos no se usan como títulos.
 
+## Migración de rutas
+
+Si las sesiones conservan una ruta de home anterior, define un remap explícito antes de ejecutar `cx`:
+
+```bash
+export CX_HOME_REMAP=/home/usuario-anterior:/home/usuario-actual
+```
+
+El remap solo se usa cuando la ruta original ya no existe y la ruta equivalente bajo el nuevo home sí existe. No modifica los históricos de Codex.
+
 ## Seguridad
 
 El programa no borra, mueve ni edita archivos de Codex. Solo modifica `~/.local/bin/cx` y el bloque marcado del archivo de configuración del shell durante la instalación.

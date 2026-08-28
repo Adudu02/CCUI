@@ -28,6 +28,7 @@ INTERNAL_PREFIXES = (
     "<base_instructions>", "<dynamic_tools>",
 )
 ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+ACTIVE_WRITER = 2
 
 
 def epoch(value):
@@ -178,13 +179,20 @@ def read_sqlite_threads():
 
 
 def effective_path(raw):
-    raw = os.path.normpath(os.path.expanduser(str(raw or "")))
+    raw = str(raw or "")
     if not raw:
         return "", ""
+    raw = os.path.normpath(os.path.expanduser(raw))
     if os.path.isdir(raw):
         return raw, ""
-    if raw == "/home/adudu" or raw.startswith("/home/adudu/"):
-        replacement = "/home/aduduworks" + raw[len("/home/adudu"):]
+    source_value, separator, target_value = os.environ.get("CX_HOME_REMAP", "").partition(":")
+    if separator and source_value and target_value:
+        source = os.path.normpath(os.path.expanduser(source_value))
+        target = os.path.normpath(os.path.expanduser(target_value))
+        matches = raw == source or raw.startswith(source + os.sep)
+        replacement = target + raw[len(source):] if matches else ""
+        if not os.path.isabs(source) or not os.path.isabs(target):
+            replacement = ""
         if os.path.isdir(replacement):
             return replacement, raw
     return raw, ""
@@ -342,7 +350,7 @@ def open_session(item):
             "cierra esa instancia y vuelve a intentarlo.",
             file=sys.stderr,
         )
-        return 1
+        return ACTIVE_WRITER
     codex = shutil.which("codex")
     if not codex:
         print("cx: no encuentro codex en PATH.", file=sys.stderr)
@@ -387,18 +395,28 @@ def main(argv=None):
         return 1
     mode = "--all" if args.all else "--last" if args.last else "--project" if args.project else "default"
     if mode == "--all":
-        records, _ = load_inventory()
-        if not records:
-            print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
-            return 1
-        action, chat = choose_chat(records)
-        return open_session(chat) if action in {"enter", "right"} and chat else 0
+        while True:
+            records, _ = load_inventory()
+            if not records:
+                print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
+                return 1
+            action, chat = choose_chat(records)
+            if action == "left":
+                mode = "default"
+                break
+            if action not in {"enter", "right"} or not chat:
+                return 0
+            result = open_session(chat)
+            if result != ACTIVE_WRITER:
+                return result
     while True:
         records, projects = load_inventory()
         if not records:
             print("cx: no encontré sesiones locales en ~/.codex/sessions/.", file=sys.stderr)
             return 1
         action, selected = choose_project(projects)
+        if action == "left":
+            continue
         if action not in {"enter", "right"} or not selected:
             return 0
         project = selected["project"]
@@ -408,14 +426,20 @@ def main(argv=None):
         if mode == "--project":
             codex = shutil.which("codex")
             os.execv(codex, [codex, "-C", project])
-        records, _ = load_inventory()
-        chats = sorted((x for x in records if x["project"] == project), key=lambda x: (-x["last_key"], x["title"].lower()))
-        if mode == "--last":
-            return open_session(chats[0]) if chats else 1
-        chat_action, chat = choose_chat(chats, selected["name"])
-        if chat_action == "left":
-            continue
-        return open_session(chat) if chat_action in {"enter", "right"} and chat else 0
+        while True:
+            records, _ = load_inventory()
+            chats = sorted((x for x in records if x["project"] == project), key=lambda x: (-x["last_key"], x["title"].lower()))
+            if mode == "--last":
+                result = open_session(chats[0]) if chats else 1
+                return 1 if result == ACTIVE_WRITER else result
+            chat_action, chat = choose_chat(chats, selected["name"])
+            if chat_action == "left":
+                break
+            if chat_action not in {"enter", "right"} or not chat:
+                return 0
+            result = open_session(chat)
+            if result != ACTIVE_WRITER:
+                return result
 
 
 if __name__ == "__main__":
